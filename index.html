@@ -1028,9 +1028,7 @@ document.addEventListener("click", e=>{
   if(e.target.closest("#btnImport")){ importSeed(); return; }
   if(e.target.closest("#btnSpSync")){ spSync(false); return; }
   if(e.target.closest("#btnSpFull")){ spSync(true); return; }
-  if(e.target.closest("#btnAtas")){ ATAS.confirm = true; renderAtasBar(); return; }
-  if(e.target.closest("#btnAtasNo")){ ATAS.confirm = false; renderAtasBar(); return; }
-  if(e.target.closest("#btnAtasYes")){ atasPublish(false); return; }
+  if(e.target.closest("#btnXl")){ xlImport(); return; }
 });
 document.addEventListener("keydown", e=>{
   if(e.key==="Escape" && $("#drawerHost").innerHTML) closeDrawer();
@@ -1259,6 +1257,7 @@ async function spSync(full, onlyId){
     const l = await lock.acquire({holder: S.me || "anon", ttlMs: 300000}).catch(()=>({acquired:true}));
     if(!l.acquired){ SP.state = "ok"; SP.msg = "Outra pessoa está sincronizando agora. Os dados chegam em instantes."; return; }
     SP.errLog = {};
+    if(!onlyId){ SP.prog = "Lendo a planilha das atas…"; renderSpBar(); await xlImport(); }
     const ctx = {list:new Map(), scanned:{...(SP.index?.scanned||{})}, files:{...(SP.index?.files||{})}, folders:0, newScan:false};
     const targets = spTargets(onlyId); let done = 0, changed = 0, errs = 0, semArquivo = 0, vazias = 0;
     await pool(targets, 2, async t => {
@@ -1298,7 +1297,6 @@ async function spSync(full, onlyId){
     const meta = {at:new Date().toISOString(), by:S.me||null, lidas:targets.length, atualizadas:changed, semArquivo, listasVazias:vazias, erros:errs, pastas:ctx.folders, motivos:SP.errLog};
     await S.db.doc("sp/status").set(meta).catch(()=>{});
     const mot = Object.entries(SP.errLog).sort((a,b)=>b[1].n-a[1].n)[0];
-    if(ATAS.meta?.auto) setTimeout(()=>atasPublish(true), 500);
     SP.state = errs ? "err" : "ok"; SP.msg = `${targets.length} requisições conferidas, ${changed} atualizadas, ${vazias} com lista ainda sem candidatos, ${semArquivo} sem lista no SharePoint${errs?`, ${errs} não puderam ser lidas${mot?` (motivo mais comum: ${mot[0]})`:""}. Clique em Sincronizar de novo para tentar só as que faltaram`:""}.`;
   }catch(e){ spError(e); }
   finally{ SP.running = false; SP.prog = ""; renderSpBar(); }
@@ -1375,20 +1373,83 @@ async function atasPublish(auto){
     await S.db.doc("config/atasErro").set({at:new Date().toISOString(), by:S.me||null, code:e?.code||"", msg:det}).catch(()=>{});
   }finally{ ATAS.running = false; ATAS.confirm = false; renderAtasBar(); }
 }
+/* ---------- Excel das atas → página (o Excel continua sendo onde a equipe atualiza) ---------- */
+const XL = { running:false, msg:"", meta:null };
+const XL_STATUS = { "ABERTA":"ABERTO", "CANCELADO":"CANCELADA", "MIGRADOS/ INTERNA":"MIGRADO/INTERNA", "MIGRADOS/INTERNA":"MIGRADO/INTERNA", "MIGRADO/ INTERNA":"MIGRADO/INTERNA" };
+function xlDate(v){ v = String(v||"").trim(); if(!v || v==="-") return null;
+  let m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/); if(m){ const y = m[3].length===2 ? "20"+m[3] : m[3]; return `${y}-${pad(+m[2])}-${pad(+m[1])}`; }
+  m = v.match(/^(\d{4})-(\d{2})-(\d{2})/); if(m) return `${m[1]}-${m[2]}-${m[3]}`;
+  if(/^\d{5}(\.\d+)?$/.test(v)){ const d = new Date(Date.UTC(1899,11,30) + Math.floor(+v)*864e5); return iso(d); }
+  return null; }
+function xlNum(v){ v = String(v||"").trim().replace(/\s/g,""); if(!v || v==="-") return null; if(/,\d+$/.test(v) && !/\.\d{3},/.test(v)) v = v.replace(/\./g,"").replace(",","."); const n = +v; return isNaN(n) ? null : n; }
+function parseConsolidado(text){
+  const out = []; let inSheet = false, cols = null;
+  for(const line of text.split("\n")){
+    if(/^## Sheet:/.test(line)){ inSheet = /CONSOLIDADO/i.test(line); cols = null; continue; }
+    if(!inSheet || /^Formulas/i.test(line)) { if(/^Formulas/i.test(line)) inSheet = false; continue; }
+    const cells = line.split("\t");
+    if(!cols){ const H = cells.map(normH); const ix = n => H.findIndex(h=>h===n || h.startsWith(n));
+      if(H.includes("WORKDAY") && H.includes("STATUS")) cols = {sup:ix("GERENTES"), wd:H.indexOf("WORKDAY"), st:H.indexOf("STATUS"), just:ix("JUSTIFICATIVA"), cid:ix("CIDADE"), car:ix("CARTEIRA"),
+        nec:ix("NECESSIDADE"), buf:H.indexOf("BUFFER"), sel:ix("SELECIONADOS"), ns:ix("NO SHOW"), pr:ix("PRESENTE"), ab:ix("DIA ABERTURA"), ini:ix("INICIO TREINAMENTO"), alo:H.indexOf("ALO"), dias:ix("DIAS DE TREINAMENTO")};
+      continue; }
+    const g = k => cols[k]>=0 ? (cells[cols[k]]||"").trim() : "";
+    const wd = normWD(g("wd")) || g("wd").toUpperCase(); if(!wd || !/^R/.test(wd)) continue;
+    const st = normH(g("st")); out.push({wd, status: XL_STATUS[st] || st, superintendente: normH(g("sup")).replace(/^#.*/,""), nota: g("just"), cidade: normH(g("cid")).replace(/^#.*/,"").replace("SAO PAULO","SÃO PAULO"),
+      carteira: g("car").toUpperCase(), necessidade: xlNum(g("nec")), buffer: xlNum(g("buf")), selecionados: xlNum(g("sel")), noShow: xlNum(g("ns")), presente: xlNum(g("pr")),
+      abertura: xlDate(g("ab")), inicioTreino: xlDate(g("ini")), alo: xlDate(g("alo")), diasTreino: xlNum(g("dias"))});
+  }
+  return out;
+}
+async function xlImport(){
+  if(XL.running || !SP.mcp || !S.canWrite || !S.live) return;
+  XL.running = true; XL.msg = ""; renderAtasBar();
+  try{
+    let text = await spRead(`file:///${ATAS.drive}/${ATAS.item}`, 1);
+    let rowsX = parseConsolidado(text);
+    if(!rowsX.length){ text = await spRead(`file:///${ATAS.drive}/${ATAS.item}`); rowsX = parseConsolidado(text); }
+    if(rowsX.length < 50) throw {code:"leitura_incompleta", message:`Só ${rowsX.length} linhas lidas da aba CONSOLIDADO.`};
+    const byWd = new Map(); for(const [id, r] of S.reqs){ const k = normWD(r.wd); if(!byWd.has(k)) byWd.set(k, []); byWd.get(k).push(id); }
+    const used = new Set(), jobs = []; const now = new Date().toISOString(), by = S.me||null; let novas = 0;
+    for(const x of rowsX){
+      const id = (byWd.get(x.wd)||[]).find(i=>!used.has(i));
+      if(!id){ novas++; jobs.push({id:null, doc:{...x, nota:undefined, aloManual:!!x.alo, bufferPct: x.necessidade ? Math.round((x.buffer||0)/x.necessidade*100) : 50, hist: x.nota && x.nota!=="-" ? [{d:now, t:x.nota, tipo:"nota", fonte:"excel"}] : [], candidatos:[], origem:"excel", criadoEm:now}}); continue; }
+      used.add(id); const raw = S.reqs.get(id), cur = derive(raw), patch = {};
+      for(const k of ["superintendente","cidade","carteira"]) if(x[k] && x[k]!==(raw[k]||"")) patch[k] = x[k];
+      for(const k of ["necessidade","buffer","diasTreino"]) if(x[k]!=null && x[k]!==num(raw[k])) patch[k] = x[k];
+      for(const k of ["abertura","inicioTreino"]) if(x[k] && x[k]!==raw[k]) patch[k] = x[k];
+      if(x.alo && x.alo!==cur.alo){ patch.alo = x.alo; patch.aloManual = true; }
+      if(!(raw.candidatos||[]).length){ for(const k of ["selecionados","noShow","presente"]) if(x[k]!=null && x[k]!==num(raw[k])) patch[k] = x[k]; }
+      const hist = [...(raw.hist||[])];
+      if(x.status && STATUSES.includes(x.status) && x.status!==raw.status){ patch.status = x.status; hist.push({d:now, t:`Status: ${raw.status||"—"} → ${x.status} (planilha)`, tipo:"status", fonte:"excel"}); }
+      if(x.nota && x.nota!=="-" && x.nota!==cur.nota && !(raw.hist||[]).some(h=>h.t===x.nota)) hist.push({d:now, t:x.nota, tipo:"nota", fonte:"excel"});
+      if(hist.length !== (raw.hist||[]).length) patch.hist = hist;
+      if(Object.keys(patch).length){ patch.atualizadoEm = now; patch.atualizadoPor = by; jobs.push({id, patch}); }
+    }
+    let k = 0;
+    await pool(jobs, 3, async j => { k++; XL.msg = `Aplicando alterações da planilha… ${k} de ${jobs.length}`; renderAtasBar();
+      if(j.id) await S.db.collection("reqs").doc(j.id).update(j.patch);
+      else { const d = {...j.doc}; delete d.nota; await S.db.collection("reqs").doc().set(d); } });
+    const meta = {at:now, by, linhas:rowsX.length, alteradas:jobs.length-novas, novas};
+    await S.db.doc("config/excel").set(meta).catch(()=>{}); XL.meta = meta;
+    XL.msg = jobs.length ? `Planilha lida: ${jobs.length-novas} requisições atualizadas e ${novas} novas.` : `Planilha lida: a página já estava igual (${rowsX.length} linhas).`;
+  }catch(e){
+    spLogErr(e);
+    XL.msg = `Não foi possível ler a planilha agora (${e?.code||"erro"}: ${String(e?.message||"").slice(0,140)}). Se ela acabou de ser salva, espere o OneDrive sincronizar e tente de novo.`;
+  }finally{ XL.running = false; renderAtasBar(); }
+}
 function renderAtasBar(){
   const el = $("#atasbar"); if(!el) return;
   if(!SP.mcp || !S.canWrite){ el.innerHTML = ""; return; }
-  const m = ATAS.meta, when = m?.at ? new Date(m.at) : null, ago = when ? Math.round((Date.now()-when)/6e4) : null;
-  const agoTxt = ago==null ? "ainda não foi atualizado pela página" : ago < 1 ? "atualizado agora" : ago < 60 ? `atualizado há ${ago} min` : ago < 1440 ? `atualizado há ${Math.round(ago/60)} h` : `atualizado em ${br(m.at.slice(0,10))}`;
-  el.innerHTML = `<div class="notice spn"><span class="sp-ico" aria-hidden="true">✉</span><p><b>Arquivo das atas</b> <span class="hint">${esc(ATAS.nome)} · pasta WFM/...WORKDAY · lido pelo gerador de atas</span><span class="sub">${
-    ATAS.running ? "Gravando o arquivo no SharePoint…" : esc(ATAS.msg || `${agoTxt[0].toUpperCase()+agoTxt.slice(1)}. Depois da primeira vez, ele é atualizado sozinho ao fim de cada sincronização.`)}</span></p>${
-    ATAS.running ? "" : ATAS.confirm ? `<span class="inline"><span class="hint">Substitui o arquivo atual. As versões anteriores ficam no histórico do SharePoint.</span><button class="btn primary sm" type="button" id="btnAtasYes">Substituir</button><button class="btn sm" type="button" id="btnAtasNo">Cancelar</button></span>`
-    : `<button class="btn sm" type="button" id="btnAtas">Atualizar arquivo das atas</button>`}</div>`;
+  const m = XL.meta, when = m?.at ? new Date(m.at) : null, ago = when ? Math.round((Date.now()-when)/6e4) : null;
+  const agoTxt = ago==null ? "ainda não foi lida" : ago < 1 ? "lida agora" : ago < 60 ? `lida há ${ago} min` : ago < 1440 ? `lida há ${Math.round(ago/60)} h` : `lida em ${br(m.at.slice(0,10))}`;
+  el.innerHTML = `<div class="notice spn"><span class="sp-ico" aria-hidden="true">⤓</span><p><b>Planilha das atas → página</b> <span class="hint">${esc(ATAS.nome)} · pasta WFM/...WORKDAY · o Excel continua sendo onde vocês atualizam; a página só lê</span><span class="sub">${
+    esc(XL.msg || `Planilha ${agoTxt}. Ela é lida sozinha a cada sincronização.`)}</span></p>${
+    XL.running ? "" : `<button class="btn sm" type="button" id="btnXl">Ler planilha agora</button>`}</div>`;
 }
 async function spStart(){
   const mcp = await claude.use("mcp").catch(()=>null); if(!mcp || !S.db) return;
   SP.mcp = mcp; SP.state = "idle"; renderSpBar(); renderAtasBar();
-  S.db.doc("config/atas").onSnapshot(s=>{ ATAS.meta = s.exists ? s.data() : null; if(!ATAS.running) renderAtasBar(); }, ()=>{});
+  S.db.doc("config/excel").onSnapshot(s=>{ XL.meta = s.exists ? s.data() : null; if(!XL.running) renderAtasBar(); }, ()=>{});
   S.db.doc("sp/index").onSnapshot(s=>{ SP.index = s.exists ? s.data() : null; }, ()=>{});
   S.db.doc("sp/status").onSnapshot(s=>{ SP.meta = s.exists ? s.data() : null; if(!SP.running) renderSpBar(); }, ()=>{});
   let st = "prompt";
