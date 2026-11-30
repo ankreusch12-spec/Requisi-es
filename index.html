@@ -300,7 +300,7 @@ label.f input,label.f select{width:100%}
     <div class="simhead">
       <div class="simq">
         <label class="f">Se abrir a requisição em<input type="date" id="simAb"></label>
-        <label class="f">Prazo até o início<select id="simMode"><option value="uteis">21 dias úteis (seg–sex), como na planilha</option><option value="corridos">21 dias corridos</option></select></label>
+        <label class="f">Prazo até o início<select id="simMode"><option value="uteis">21 dias úteis (seg–sex), como na planilha</option><option value="corridos">21 dias corridos (segunda a sábado)</option></select></label>
         <label class="f inline" style="flex-direction:row;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="simCap"> Se cair do dia 25 em diante, usar o dia 24</label>
       </div>
       <div class="simans" id="simAns"></div>
@@ -429,10 +429,8 @@ const shiftDay = (isoD, n) => { const d = parse(isoD); d.setUTCDate(d.getUTCDate
 function simStart(abISO, mode, cap){
   let t;
   if(mode==="corridos"){
-    // 21 dias corridos: sábados e domingos contam, feriados são pulados (não contam); se terminar em fim de semana ou feriado, vai para o próximo dia útil
-    const H = new Set(S.fer.map(f=>f.data)); let n = 0; t = abISO;
-    while(n < 21){ t = shiftDay(t, 1); if(!H.has(t)) n++; }
-    while(!isBizDay(t,false)) t = shiftDay(t, 1);
+    // 21 dias de segunda a sábado: domingos e feriados não contam
+    t = addWorkdays(abISO, 21, {sat:true, hol:true});
   }
   else t = addWorkdays(abISO, 21, {sat:false, hol:true});
   const capped = cap !== false && parse(t).getUTCDate() >= 25;
@@ -665,7 +663,7 @@ function renderSimulador(){
   const fer = S.fer.filter(f=>f.data>ab && f.data<=st.data && isBizDayRaw(f.data,false)).sort((a,b)=>a.data.localeCompare(b.data));
   $("#simAns").innerHTML = `<span class="l">Abrindo em ${esc(brW(ab))}, o treinamento começa em</span>
     <span class="v">${esc(br(st.data))}<small>${WDN[parse(st.data).getUTCDay()]}</small></span>
-    <p>${mode==="uteis"?"21 dias úteis, de segunda a sexta":"21 dias corridos sem contar os feriados; se terminar em fim de semana ou feriado, vai para o próximo dia útil"}${fer.length?`, pulando ${fer.map(f=>`<b>${esc(br(f.data))}</b> (${esc(f.nome)})`).join(", ")}`:", sem feriados no caminho"}.${st.capped?" Caiu do dia 25 em diante, então foi para o <b>dia 24</b>.":""}</p>
+    <p>${mode==="uteis"?"21 dias úteis, de segunda a sexta":"21 dias de segunda a sábado, sem contar domingos e feriados"}${fer.length?`, pulando ${fer.map(f=>`<b>${esc(br(f.data))}</b> (${esc(f.nome)})`).join(", ")}`:", sem feriados no caminho"}.${st.capped?" Caiu do dia 25 em diante, então foi para o <b>dia 24</b>.":""}</p>
     <p>O ALO de cada carteira está na tabela: início + dias de treinamento, de segunda a sábado, sem feriados.</p>`;
   const q = $("#simQ").value.trim().toLowerCase(), cid = $("#simCid").value, sup = $("#simSup").value;
   const list = cards.filter(c=>(!q || [c.nome,c.conta,c.superintendente].join(" ").toLowerCase().includes(q)) && (!cid || c.cidade===cid) && (!sup || c.superintendente===sup)).sort((a,b)=>a.nome.localeCompare(b.nome,"pt-BR"));
