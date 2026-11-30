@@ -1369,7 +1369,10 @@ async function atasPublish(auto){
     ATAS.msg = /lock|423|in use|checked out/i.test(m) ? "O arquivo das atas está aberto ou bloqueado por alguém. Feche o Excel e tente de novo."
       : (e?.code==="not_in_manifest"||e?.code==="approval_required"||e?.code==="consent_required") ? "A página precisa da sua permissão para gravar no SharePoint. Clique em Atualizar e aceite."
       : "Não foi possível atualizar o arquivo das atas agora. Tente de novo em instantes.";
+    const det = `${e?.code||"erro"}: ${m.replace(/[\w.+-]+@[\w.-]+/g,"…").slice(0,220)}`;
+    ATAS.msg += ` (detalhe: ${det})`;
     spLogErr(e);
+    await S.db.doc("config/atasErro").set({at:new Date().toISOString(), by:S.me||null, code:e?.code||"", msg:det}).catch(()=>{});
   }finally{ ATAS.running = false; ATAS.confirm = false; renderAtasBar(); }
 }
 function renderAtasBar(){
