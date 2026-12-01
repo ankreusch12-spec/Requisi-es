@@ -1382,15 +1382,23 @@ async function atasPublish(auto){
 const XL = { running:false, msg:"", meta:null };
 const XL_STATUS = { "ABERTA":"ABERTO", "CANCELADO":"CANCELADA", "MIGRADOS/ INTERNA":"MIGRADO/INTERNA", "MIGRADOS/INTERNA":"MIGRADO/INTERNA", "MIGRADO/ INTERNA":"MIGRADO/INTERNA" };
 function xlDate(v){ v = String(v||"").trim(); if(!v || v==="-") return null;
-  let m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/); if(m){ const y = m[3].length===2 ? "20"+m[3] : m[3]; return `${y}-${pad(+m[2])}-${pad(+m[1])}`; }
+  let m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/); if(m){ const y = m[3].length===2 ? "20"+m[3] : m[3]; if(+y < 2000 || +m[1] < 1 || +m[2] < 1) return null; return `${y}-${pad(+m[2])}-${pad(+m[1])}`; }
   m = v.match(/^(\d{4})-(\d{2})-(\d{2})/); if(m) return `${m[1]}-${m[2]}-${m[3]}`;
   if(/^\d{5}(\.\d+)?$/.test(v)){ const d = new Date(Date.UTC(1899,11,30) + Math.floor(+v)*864e5); return iso(d); }
   return null; }
 function xlNum(v){ v = String(v||"").trim().replace(/\s/g,""); if(!v || v==="-") return null; if(/,\d+$/.test(v) && !/\.\d{3},/.test(v)) v = v.replace(/\./g,"").replace(",","."); const n = +v; return isNaN(n) ? null : n; }
-function parseConsolidado(text){
-  const out = []; let inSheet = false, cols = null;
+function xlSheets(text){
+  const out = []; let on = false;
+  for(const line of text.split("\n").slice(0, 40)){
+    if(/^Worksheets/i.test(line)){ on = true; continue; }
+    if(on){ const m = line.match(/^(\d+)\.\s+(.+?)\s*(\[hidden\])?\s*$/); if(m) out.push({n:+m[1], nome:m[2].trim()}); else if(out.length) break; }
+  }
+  return out;
+}
+function parseConsolidado(text, aba){
+  const out = []; let inSheet = false, cols = null; const alvo = normH(aba || "CONSOLIDADO");
   for(const line of text.split("\n")){
-    if(/^## Sheet:/.test(line)){ inSheet = /CONSOLIDADO/i.test(line); cols = null; continue; }
+    if(/^## Sheet:/.test(line)){ inSheet = normH(line.replace(/^## Sheet:\s*/,"").split(" — ")[0]) === alvo; cols = null; continue; }
     if(!inSheet || /^Formulas/i.test(line)) { if(/^Formulas/i.test(line)) inSheet = false; continue; }
     const cells = line.split("\t");
     if(!cols){ const H = cells.map(normH); const ix = n => H.findIndex(h=>h===n || h.startsWith(n));
@@ -1399,7 +1407,7 @@ function parseConsolidado(text){
       continue; }
     const g = k => cols[k]>=0 ? (cells[cols[k]]||"").trim() : "";
     const wd = normWD(g("wd")) || g("wd").toUpperCase(); if(!wd || !/^R/.test(wd)) continue;
-    const st = normH(g("st")); out.push({wd, status: XL_STATUS[st] || st, superintendente: normH(g("sup")).replace(/^#.*/,""), nota: g("just"), cidade: normH(g("cid")).replace(/^#.*/,"").replace("SAO PAULO","SÃO PAULO"),
+    const st = normH(g("st")); out.push({wd, status: XL_STATUS[st] || st, superintendente: g("sup").toUpperCase().replace(/\s+/g," ").trim().replace(/^#.*/,""), nota: g("just"), cidade: g("cid").toUpperCase().replace(/\s+/g," ").trim().replace(/^#.*/,""),
       carteira: g("car").toUpperCase(), necessidade: xlNum(g("nec")), buffer: xlNum(g("buf")), selecionados: xlNum(g("sel")), noShow: xlNum(g("ns")), presente: xlNum(g("pr")),
       abertura: xlDate(g("ab")), inicioTreino: xlDate(g("ini")), alo: xlDate(g("alo")), diasTreino: xlNum(g("dias"))});
   }
@@ -1409,17 +1417,23 @@ async function xlImport(){
   if(XL.running || !SP.mcp || !S.canWrite || !S.live) return;
   XL.running = true; XL.msg = ""; renderAtasBar();
   try{
-    let text = await spRead(`file:///${ATAS.drive}/${ATAS.item}`, 1);
-    let rowsX = parseConsolidado(text);
-    if(!rowsX.length){ text = await spRead(`file:///${ATAS.drive}/${ATAS.item}`); rowsX = parseConsolidado(text); }
-    if(rowsX.length < 50) throw {code:"leitura_incompleta", message:`Só ${rowsX.length} linhas lidas da aba CONSOLIDADO.`};
+    // a leitura do conector mostra só as primeiras ~540 linhas de cada aba; por isso a página prefere a aba SITE (só abertas e recentes)
+    const uri = `file:///${ATAS.drive}/${ATAS.item}`;
+    let text = await spRead(uri, 1);
+    const site = xlSheets(text).find(x=>/^(SITE|PAGINA|PÁGINA)$/i.test(x.nome));
+    let aba = "CONSOLIDADO";
+    if(site){ aba = site.nome; if(site.n !== 1) text = await spRead(uri, site.n); }
+    let rowsX = parseConsolidado(text, aba);
+    const truncado = /rows of sheet .* were not shown/i.test(text);
+    if(!site && rowsX.length < 50) throw {code:"leitura_incompleta", message:`Só ${rowsX.length} linhas lidas da aba CONSOLIDADO.`};
+    if(site && !rowsX.length) throw {code:"aba_site_vazia", message:"A aba SITE não trouxe linhas. Confira a fórmula."};
     const byWd = new Map(); for(const [id, r] of S.reqs){ const k = normWD(r.wd); if(!byWd.has(k)) byWd.set(k, []); byWd.get(k).push(id); }
     const used = new Set(), jobs = []; const now = new Date().toISOString(), by = S.me||null; let novas = 0;
     for(const x of rowsX){
       const id = (byWd.get(x.wd)||[]).find(i=>!used.has(i));
       if(!id){ novas++; jobs.push({id:null, doc:{...x, nota:undefined, aloManual:!!x.alo, bufferPct: x.necessidade ? Math.round((x.buffer||0)/x.necessidade*100) : 50, hist: x.nota && x.nota!=="-" ? [{d:now, t:x.nota, tipo:"nota", fonte:"excel"}] : [], candidatos:[], origem:"excel", criadoEm:now}}); continue; }
       used.add(id); const raw = S.reqs.get(id), cur = derive(raw), patch = {};
-      for(const k of ["superintendente","cidade","carteira"]) if(x[k] && x[k]!==(raw[k]||"")) patch[k] = x[k];
+      for(const k of ["superintendente","cidade","carteira"]) if(x[k] && normH(x[k])!==normH(raw[k]||"")) patch[k] = x[k];
       for(const k of ["necessidade","buffer","diasTreino"]) if(x[k]!=null && x[k]!==num(raw[k])) patch[k] = x[k];
       for(const k of ["abertura","inicioTreino"]) if(x[k] && x[k]!==raw[k]) patch[k] = x[k];
       if(x.alo && x.alo!==cur.alo){ patch.alo = x.alo; patch.aloManual = true; }
@@ -1434,9 +1448,10 @@ async function xlImport(){
     await pool(jobs, 3, async j => { k++; XL.msg = `Aplicando alterações da planilha… ${k} de ${jobs.length}`; renderAtasBar();
       if(j.id) await S.db.collection("reqs").doc(j.id).update(j.patch);
       else { const d = {...j.doc}; delete d.nota; await S.db.collection("reqs").doc().set(d); } });
-    const meta = {at:now, by, linhas:rowsX.length, alteradas:jobs.length-novas, novas};
+    const meta = {at:now, by, linhas:rowsX.length, alteradas:jobs.length-novas, novas, aba, truncado};
     await S.db.doc("config/excel").set(meta).catch(()=>{}); XL.meta = meta;
-    XL.msg = jobs.length ? `Planilha lida: ${jobs.length-novas} requisições atualizadas e ${novas} novas.` : `Planilha lida: a página já estava igual (${rowsX.length} linhas).`;
+    XL.msg = (jobs.length ? `Aba ${aba} lida: ${jobs.length-novas} requisições atualizadas e ${novas} novas.` : `Aba ${aba} lida: a página já estava igual (${rowsX.length} linhas).`)
+      + (truncado ? ` Atenção: a leitura só alcança as primeiras ${rowsX.length} linhas da aba ${aba}; as requisições do fim da planilha ficaram de fora.${site ? "" : " Crie a aba SITE no Excel para resolver."}` : "");
   }catch(e){
     spLogErr(e);
     XL.msg = `Não foi possível ler a planilha agora (${e?.code||"erro"}: ${String(e?.message||"").slice(0,140)}). Se ela acabou de ser salva, espere o OneDrive sincronizar e tente de novo.`;
@@ -1448,7 +1463,7 @@ function renderAtasBar(){
   const m = XL.meta, when = m?.at ? new Date(m.at) : null, ago = when ? Math.round((Date.now()-when)/6e4) : null;
   const agoTxt = ago==null ? "ainda não foi lida" : ago < 1 ? "lida agora" : ago < 60 ? `lida há ${ago} min` : ago < 1440 ? `lida há ${Math.round(ago/60)} h` : `lida em ${br(m.at.slice(0,10))}`;
   el.innerHTML = `<div class="notice spn"><span class="sp-ico" aria-hidden="true">⤓</span><p><b>Planilha das atas → página</b> <span class="hint">${esc(ATAS.nome)} · pasta WFM/...WORKDAY · o Excel continua sendo onde vocês atualizam; a página só lê</span><span class="sub">${
-    esc(XL.msg || `Planilha ${agoTxt}. Ela é lida sozinha a cada sincronização.`)}</span></p>${
+    esc(XL.msg || (m?.truncado ? `Planilha ${agoTxt}, mas só as primeiras ${m.linhas} linhas da aba ${m.aba||"CONSOLIDADO"} foram alcançadas. Crie a aba SITE no Excel para a página ler as requisições recentes.` : `Planilha ${agoTxt} (aba ${m?.aba||"CONSOLIDADO"}). Ela é lida sozinha a cada sincronização.`))}</span></p>${
     XL.running ? "" : `<button class="btn sm" type="button" id="btnXl">Ler planilha agora</button>`}</div>`;
 }
 async function spStart(){
